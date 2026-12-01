@@ -26,6 +26,7 @@ from megatron.core.utils import (
 )
 
 from .optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
+from .sso import SpectralSphereOptimizer
 
 try:
     from emerging_optimizers import registry
@@ -114,6 +115,7 @@ class EmergingOptimizerEntry:
         config_to_cls: Optional ``(config) -> type`` callable. When provided, overrides
             ``optimizer_cls`` so the instantiated class can vary based on config (e.g.
             selecting ``LayerShardedMuon`` when ``muon_tp_mode == 'layer_sharded'``).
+        requires_emerging_optimizers: Whether the external package must be installed.
         default_param_overrides: Per-parameter config overrides applied automatically
             (e.g. route non-linear params to Adam).
     """
@@ -122,6 +124,7 @@ class EmergingOptimizerEntry:
     init_state_fn: Callable = _eopt_init_state_fn
     config_to_kwargs: Callable | None = None
     config_to_cls: Callable | None = None
+    requires_emerging_optimizers: bool = True
     default_param_overrides: Dict[ParamKey, Dict[str, Any]] = field(
         default_factory=_default_param_overrides_factory
     )
@@ -167,6 +170,13 @@ def _is_muon_excluded(param):
     return not getattr(param, 'use_muon', True) or _is_nonlinear_or_embedding(param)
 
 
+def _is_sso_excluded(param):
+    """True for parameters assigned to the scalar optimizer under SSO."""
+    if hasattr(param, "use_sso"):
+        return not (bool(param.use_sso) and param.ndim >= 2)
+    return _is_muon_excluded(param)
+
+
 def _get_qkv_split_shapes(model_cfg) -> list[int]:
     """Compute QKV split shapes from model config."""
     query_projection_size = (
@@ -183,7 +193,7 @@ def _get_qkv_split_shapes(model_cfg) -> list[int]:
 
 
 # ===========================================================================
-# Registry – populated below only when emerging_optimizers is installed.
+# Registry – populated below.
 # ===========================================================================
 
 _EMERGING_OPTIMIZERS: Dict[str, EmergingOptimizerEntry] = {}
@@ -766,6 +776,20 @@ def _kwargs_from_config(optimizer_cls: type, prefix: str, config) -> Dict[str, A
     return kwargs
 
 
+def _sso_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
+    kwargs = _kwargs_from_config(SpectralSphereOptimizer, "sso", config)
+    kwargs["use_decoupled_weight_decay"] = config.decoupled_weight_decay
+    if config.sso_split_qkv:
+        model_config = getattr(model_chunks[0], "config", None)
+        if all(
+            hasattr(model_config, attr)
+            for attr in ("num_attention_heads", "num_query_groups", "kv_channels")
+        ):
+            kwargs["qkv_split_shapes"] = _get_qkv_split_shapes(model_config)
+    kwargs["pg_collection"] = pg_collection
+    return kwargs
+
+
 def _muon_config_to_cls(config) -> type:
     """The ``muon`` registry entry's class.
 
@@ -839,6 +863,16 @@ def _default_adam_based_eopt_config_to_kwargs(
 # -----------------------------------------------------------------------
 _EMERGING_OPTIMIZERS.update(
     {
+        'sso': EmergingOptimizerEntry(
+            optimizer_cls=SpectralSphereOptimizer,
+            requires_emerging_optimizers=False,
+            config_to_kwargs=_sso_config_to_kwargs,
+            default_param_overrides={
+                ParamKey(predicate=ParamPredicate(name="sso_excluded", fn=_is_sso_excluded)): {
+                    'optimizer': 'adam'
+                }
+            },
+        ),
         'muon': EmergingOptimizerEntry(
             optimizer_cls=TensorParallelMuon,
             init_state_fn=_eopt_init_state_fn,

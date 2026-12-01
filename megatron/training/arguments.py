@@ -2626,6 +2626,137 @@ def _add_regularization_args(parser):
                        'numerical stability')
     group.add_argument('--sgd-momentum', type=float, default=0.9,
                        help='Momentum factor for sgd')
+    group.add_argument(
+        '--sso-momentum',
+        type=float,
+        default=0.9,
+        help='EMA coefficient for the SSO momentum buffer.',
+    )
+    group.add_argument(
+        '--sso-nesterov',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Use Nesterov momentum in SSO.',
+    )
+    group.add_argument(
+        '--sso-power-iteration-steps',
+        type=int,
+        default=5,
+        help='Number of warm-started power iterations.',
+    )
+    group.add_argument(
+        '--sso-msign-steps', type=int, default=8, help='Number of Newton–Schulz stages.'
+    )
+    group.add_argument(
+        '--sso-solver-tol',
+        type=float,
+        default=1e-06,
+        help='Absolute tolerance for the tangent-space constraint.',
+    )
+    group.add_argument(
+        '--sso-solver-max-iterations',
+        type=int,
+        default=20,
+        help='Maximum number of tangent-space bisection iterations.',
+    )
+    group.add_argument(
+        '--sso-radius-mode',
+        type=str,
+        default='spectral_mup',
+        choices=('spectral_mup', 'identity', 'initialize'),
+        help='Rule for setting the target spectral radius.',
+    )
+    group.add_argument(
+        '--sso-radius-scaler',
+        type=float,
+        default=1.0,
+        help='Multiplier for the target spectral radius.',
+    )
+    group.add_argument(
+        '--sso-scale-mode',
+        type=str,
+        default='spectral_mup',
+        choices=('spectral_mup', 'align_adamw_rms', 'shape_scaling'),
+        help='Rule for scaling the SSO update.',
+    )
+    group.add_argument(
+        '--sso-retract-mode',
+        type=str,
+        default='hard',
+        choices=('hard', 'dynamic'),
+        help='Weight retraction rule.',
+    )
+    group.add_argument(
+        '--sso-retract-alpha',
+        type=float,
+        default=0.05,
+        help='Strength of the learning-rate-scaled dynamic retraction.',
+    )
+    group.add_argument(
+        '--sso-coefficient-type',
+        type=str,
+        default='polar_express',
+        choices=('polar_express', 'int8_safe'),
+        help='Newton–Schulz coefficient schedule.',
+    )
+    group.add_argument(
+        '--sso-ns-precision',
+        type=str,
+        default='bf16',
+        choices=('bf16', 'fp16', 'fp32', 'int8'),
+        help='Newton–Schulz compute precision.',
+    )
+    group.add_argument(
+        '--sso-use-gram',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Use Gram-form Newton–Schulz for high aspect ratios.',
+    )
+    group.add_argument(
+        '--sso-gram-aspect-threshold',
+        type=float,
+        default=5.0,
+        help='Minimum ratio of longer to shorter side for Gram-form Newton–Schulz.',
+    )
+    group.add_argument(
+        '--sso-gram-reset',
+        type=str,
+        default='00100',
+        help='Repeating binary mask selecting Gram resets after stages marked 1.',
+    )
+    group.add_argument(
+        '--sso-fp16-first',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Run the first INT8 Newton–Schulz stage in FP16.',
+    )
+    group.add_argument(
+        '--sso-split-qkv',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Apply SSO separately to the projections in fused QKV weights.',
+    )
+    group.add_argument(
+        '--sso-tp-mode',
+        type=str,
+        default='duplicated',
+        choices=('duplicated', 'blockwise'),
+        help='Apply SSO to gathered matrices or local TP blocks.',
+    )
+    group.add_argument(
+        '--sso-extra-scale-factor',
+        type=float,
+        default=1.0,
+        help='Additional multiplier for the SSO update.',
+    )
+    group.add_argument(
+        '--sso-scalar-optimizer',
+        type=str,
+        default='adam',
+        choices=('adam', 'lion'),
+        help='Optimizer for parameters excluded from SSO.',
+    )
+
     group.add_argument('--muon-momentum', type=float, default=0.9,
                        help='Momentum factor for Muon optimizer')
     group.add_argument('--muon-no-split-qkv', action='store_false', default=True,
@@ -2769,11 +2900,15 @@ def _add_training_args(parser):
     group.add_argument('--use-flash-attn', action='store_true',
                        help='use FlashAttention implementation of attention. '
                        'https://arxiv.org/abs/2205.14135')
-    group.add_argument('--optimizer', type=str, default='adam',
-                       choices=['adam', 'sgd', 'muon', 'dist_muon', 'lion', 'soap', 'adaptive_muon'],
-                       help='Optimizer function. '
-                            'Note: dist_muon is deprecated; use --optimizer muon '
-                            'with --use-distributed-optimizer instead.')
+    group.add_argument(
+        '--optimizer',
+        type=str,
+        default='adam',
+        choices=['adam', 'sgd', 'muon', 'dist_muon', 'lion', 'soap', 'adaptive_muon', 'sso'],
+        help='Optimizer function. '
+        'Note: dist_muon is deprecated; use --optimizer muon '
+        'with --use-distributed-optimizer instead.',
+    )
     group.add_argument('--optimizer-cpu-offload', action='store_true',
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',

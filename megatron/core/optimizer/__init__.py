@@ -236,15 +236,15 @@ def get_mup_config_overrides(
             return True
         return False
 
-    def is_muon_managed_matrix_parameter(param: torch.nn.Parameter, _: str) -> bool:
-        if not is_muon_optimizer:
+    def is_matrix_optimizer_parameter(param: torch.nn.Parameter, _: str) -> bool:
+        if not (is_muon_optimizer or optimizer_type_lower == 'sso'):
             return False
         return is_managed_by_layer_wise_optimizer(param)
 
     def should_scale_lr_with_mup(param: torch.nn.Parameter, param_name: str) -> bool:
         if decoupled_lr_enabled and getattr(param, 'is_embedding_or_output_parameter', False):
             return False
-        if is_muon_managed_matrix_parameter(param, param_name):
+        if is_matrix_optimizer_parameter(param, param_name):
             return False
         return not is_vector_like_parameter(param, param_name)
 
@@ -256,7 +256,7 @@ def get_mup_config_overrides(
     def should_scale_eps_with_mup(param: torch.nn.Parameter, param_name: str) -> bool:
         if is_vector_like_parameter(param, param_name):
             return False
-        if is_muon_managed_matrix_parameter(param, param_name):
+        if is_matrix_optimizer_parameter(param, param_name):
             return False
         # MuP Appendix B.3: eps scales with fan_in when non-negligible.
         # This implementation follows the common denominator form: sqrt(v) + eps.
@@ -837,15 +837,18 @@ def check_config_overrides_consistency(
 def _get_default_param_overrides(config: OptimizerConfig, eopt_name: str) -> Dict[ParamKey, Any]:
     """Return the default param overrides of an emerging optimizer.
 
-    For Muon-family optimizers, the scalar optimizer that handles non-linear/embedding
-    params is configurable via ``config.muon_scalar_optimizer`` (e.g., 'adam' or 'lion');
-    deep-copy the registry defaults before rewriting so we never mutate shared state.
+    Muon and SSO can select a scalar optimizer for excluded parameters.
+    Copy the registry defaults before applying that selection.
     """
     default_param_overrides = copy.deepcopy(_EMERGING_OPTIMIZERS[eopt_name].default_param_overrides)
-    if eopt_name in ('muon', 'adaptive_muon'):
+    if eopt_name in ('muon', 'adaptive_muon', 'sso'):
         for override in default_param_overrides.values():
             if override.get('optimizer') in ('adam', 'lion'):
-                override['optimizer'] = config.muon_scalar_optimizer
+                override['optimizer'] = (
+                    config.sso_scalar_optimizer
+                    if eopt_name == 'sso'
+                    else config.muon_scalar_optimizer
+                )
     return default_param_overrides
 
 
@@ -882,6 +885,9 @@ def _get_megatron_emerging_optimizer(
         eopt_name = bare_name
         use_layer_wise = True
 
+    if eopt_name not in _EMERGING_OPTIMIZERS:
+        raise ValueError(f"Unsupported emerging optimizer: {eopt_name}")
+
     if any(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
         if not all(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
             raise ValueError("MFSDP v2 requires every model chunk to be wrapped with MFSDP v2.")
@@ -889,7 +895,10 @@ def _get_megatron_emerging_optimizer(
             config, model_chunks, config_overrides, pg_collection, param_group_process_group
         )
 
-    if not HAVE_EMERGING_OPTIMIZERS:
+    if (
+        _EMERGING_OPTIMIZERS[eopt_name].requires_emerging_optimizers
+        and not HAVE_EMERGING_OPTIMIZERS
+    ):
         raise ImportError(
             f"emerging-optimizers package is required for optimizer='{eopt_name}'. "
             "Install it with: pip install emerging-optimizers"
@@ -900,8 +909,6 @@ def _get_megatron_emerging_optimizer(
         "split model_chunks into (first, rest) groups, so the per-chunk param-gather "
         "dispatch never fires. Disable one of the two flags."
     )
-    if eopt_name not in _EMERGING_OPTIMIZERS:
-        raise ValueError(f"Unsupported emerging optimizer: {eopt_name}")
     if config.fp16:
         raise ValueError('emerging optimizer with fp16 is not supported.')
 
@@ -919,7 +926,11 @@ def _get_megatron_emerging_optimizer(
             if 'experts' in name and 'shared' not in name:
                 param.expert_tp = True
             # TODO(deyuf): support MLA
-            if 'linear_qkv.weight' in name and len(param.shape) == 2:
+            if (
+                'linear_qkv.weight' in name
+                and param.ndim == 2
+                and (eopt_name != 'sso' or config.sso_split_qkv)
+            ):
                 if qkv_split_shapes is None:
                     qkv_split_shapes = _get_qkv_split_shapes(model_chunk.config)
                 # MUST be pre-GTP-sharding rows, not param.shape[0] (this rank's shard):

@@ -40,12 +40,12 @@ logger = logging.getLogger(__name__)
 def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
     """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
 
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
-    via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
-    explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
-
-    This DDP-buffer ownership rule must match Muon's parameter-group routing.
+    Explicit ``use_sso`` takes precedence for matrix weights and matrix banks.
+    Otherwise, use the Muon eligibility rule for 2D weights and embeddings.
+    This DDP-buffer ownership rule must match the optimizer's parameter-group routing.
     """
+    if hasattr(param, 'use_sso'):
+        return bool(param.use_sso) and param.ndim >= 2
     if not getattr(param, 'use_muon', True):
         return False
     if not param.dim() == 2:
@@ -294,19 +294,17 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         def _ns_compute_cost(param):
             """Estimate Newton-Schulz compute cost for a parameter.
 
-            Newton-Schulz only runs on matrices, so anything that is not 2D falls
-            back to its element count. For a 2D param the cost is
-            ~ max(M,N) * min(M,N)^2, the dominant term in the orthogonalization;
-            GTP-sharded params reconstruct the full post-AllGather shape first
-            (GTP always shards along dim 0).
+            A matrix costs approximately M * N * min(M, N). Multiply by the
+            number of matrices for batched weights and reconstruct the gathered
+            dim 0 for GTP rematerialization.
             """
-            if param.dim() != 2:
-                return param.data.nelement()
-            m, n = param.data.shape
+            if param.ndim < 2:
+                return param.numel()
+            shape = list(param.shape)
             if getattr(param, 'is_gtp_weight_remat', False):
-                m = m * getattr(param, 'gtp_remat_size', 1)
-            small = min(m, n)
-            return m * n * small
+                shape[0] *= getattr(param, 'gtp_remat_size', 1)
+            m, n = shape[-2:]
+            return math.prod(shape[:-2]) * m * n * min(m, n)
 
         def _emit_bucket(
             chunk_params: List[torch.nn.Parameter], shared_embedding: bool = False

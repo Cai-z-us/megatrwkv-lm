@@ -18,6 +18,7 @@ from megatron.core.utils import log_single_rank, to_local_if_dtensor
 from .dict_utils import nested_values
 from .mapping import (
     LocalNonpersistentObject,
+    ShardedObject,
     ShardedStateDict,
     ShardedTensor,
     ShardedTensorFactory,
@@ -114,6 +115,7 @@ def optim_state_to_sharding_state(
     optim_state_dict: StateDict,
     id_to_sharded_param_map: Dict[int, ShardedTensor],
     exclude_keys: Tuple[str] = (),
+    shard_local_state_keys: Tuple[str] = (),
 ):
     """Turn optimizer state dict to sharded state dict based on model state dict *in-place*.
 
@@ -129,6 +131,8 @@ def optim_state_to_sharding_state(
             to model sharded tensors. Can be generated with `get_param_id_to_sharded_param_map`
             function.
         exclude_keys (Tuple[str]): optimizer state keys to exclude from the final state dict.
+        shard_local_state_keys (Tuple[str]): state keys whose shape and semantics belong
+            to the current parameter shard. These are saved as fixed-layout objects.
 
     Returns:
         None: state dict is modified in place
@@ -136,15 +140,37 @@ def optim_state_to_sharding_state(
     sharded_state = {}
     for param_id, param_state in optim_state_dict['state'].items():
         sharded_state[param_id] = {}
+        local_shard = None
         for state_key, param in param_state.items():
             if state_key in exclude_keys:
                 continue
-            if param_id in id_to_sharded_param_map:
-                sharded_state[param_id][state_key] = make_sharded_optimizer_tensor(
-                    id_to_sharded_param_map[param_id], param, prefix=f'optimizer.state.{state_key}'
+            if param_id not in id_to_sharded_param_map:
+                raise ValueError(f'Param id {param_id} does not match any model sharded param')
+            model_param = id_to_sharded_param_map[param_id]
+            prefix = f'optimizer.state.{state_key}'
+            if state_key in shard_local_state_keys:
+                # Factories such as fused QKV encode their offsets in the built tensors.
+                if local_shard is None:
+                    local_shard = model_param
+                    if isinstance(model_param, ShardedTensorFactory):
+                        local_shard = next(
+                            shard
+                            for shard in nested_values(model_param.build())
+                            if isinstance(shard, ShardedTensor)
+                        )
+                offset = '.'.join(map(str, local_shard.global_offset))
+                shape = '.'.join(map(str, local_shard.local_shape))
+                sharded_state[param_id][state_key] = ShardedObject(
+                    f'{prefix}.{offset}_{shape}.{local_shard.key}',
+                    param,
+                    (1,),
+                    (0,),
+                    local_shard.replica_id,
                 )
             else:
-                raise ValueError(f'Param id {param_id} does not match any model sharded param')
+                sharded_state[param_id][state_key] = make_sharded_optimizer_tensor(
+                    model_param, param, prefix=prefix
+                )
 
     optim_state_dict['param_groups'] = deepcopy(optim_state_dict['param_groups'])
     for group in optim_state_dict['param_groups']:

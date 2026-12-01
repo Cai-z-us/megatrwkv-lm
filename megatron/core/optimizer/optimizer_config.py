@@ -9,6 +9,7 @@ from typing import Callable, Optional, Tuple, Union
 import torch
 
 from ..utils import is_te_min_version
+from .sso import _validate_sso_options
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +359,69 @@ class OptimizerConfig:
     soap_use_kl_shampoo: bool = True
     """Whether to use the KL-Shampoo preconditioner."""
 
+    sso_momentum: float = 0.9
+    """EMA coefficient for the SSO momentum buffer."""
+
+    sso_nesterov: bool = True
+    """Use Nesterov momentum in SSO."""
+
+    sso_power_iteration_steps: int = 5
+    """Number of warm-started power iterations."""
+
+    sso_msign_steps: int = 8
+    """Number of Newton–Schulz stages."""
+
+    sso_solver_tol: float = 1e-6
+    """Absolute tolerance for the tangent-space constraint."""
+
+    sso_solver_max_iterations: int = 20
+    """Maximum number of tangent-space bisection iterations."""
+
+    sso_radius_mode: str = 'spectral_mup'
+    """Rule for setting the target spectral radius."""
+
+    sso_radius_scaler: float = 1.0
+    """Multiplier for the target spectral radius."""
+
+    sso_scale_mode: str = 'spectral_mup'
+    """Rule for scaling the SSO update."""
+
+    sso_retract_mode: str = 'hard'
+    """Weight retraction rule."""
+
+    sso_retract_alpha: float = 0.05
+    """Strength of the learning-rate-scaled dynamic retraction."""
+
+    sso_coefficient_type: str = 'polar_express'
+    """Newton–Schulz coefficient schedule."""
+
+    sso_ns_precision: str = 'bf16'
+    """Newton–Schulz compute precision."""
+
+    sso_use_gram: bool = True
+    """Use Gram-form Newton–Schulz for high aspect ratios."""
+
+    sso_gram_aspect_threshold: float = 5.0
+    """Minimum ratio of longer to shorter side for Gram-form Newton–Schulz."""
+
+    sso_gram_reset: str = '00100'
+    """Repeating binary mask selecting Gram resets after stages marked 1."""
+
+    sso_fp16_first: bool = True
+    """Run the first INT8 Newton–Schulz stage in FP16."""
+
+    sso_split_qkv: bool = False
+    """Apply SSO separately to the projections in fused QKV weights."""
+
+    sso_tp_mode: str = 'duplicated'
+    """Apply SSO to gathered matrices or local TP blocks."""
+
+    sso_extra_scale_factor: float = 1.0
+    """Additional multiplier for the SSO update."""
+
+    sso_scalar_optimizer: str = 'adam'
+    """Optimizer for parameters excluded from SSO."""
+
     adaptive_muon_moment2_method: str = "adamuon"
     """The method to use for the moment2 update in Adaptive Muon optimizer."""
 
@@ -473,6 +537,8 @@ class OptimizerConfig:
             or self.rmsnorm_weight_decay_mult < 0.0
         ):
             raise ValueError("rmsnorm_weight_decay_mult must be a finite nonnegative value")
+
+        _validate_sso_options(vars(self), prefix="sso_")
 
         if self.optimizer == 'dist_muon':
             logger.warning(

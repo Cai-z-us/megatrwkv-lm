@@ -30,15 +30,40 @@ def _step(optimizer, weight):
     optimizer.step()
 
 
-@pytest.mark.parametrize("batched", [False, True])
-def test_hard_retraction(batched, monkeypatch):
+@pytest.mark.parametrize("transpose", [False, True])
+def test_initial_radius_and_zero_lr(transpose, monkeypatch):
     def unexpected_solver(*args):
         pytest.fail("Zero learning rate should skip the tangent solver")
 
     monkeypatch.setattr(sso, "_solve_tangent", unexpected_solver)
+    initial = torch.randn(4, 32, 64, generator=torch.Generator().manual_seed(13))
+    initial[0].zero_()
+    initial[1] = torch.nn.functional.pad(torch.diag(torch.linspace(1, 0.9, 32)), (0, 32))
+    if transpose:
+        initial = initial.mT
+    weight = torch.nn.Parameter(initial.clone())
+    optimizer = SpectralSphereOptimizer(
+        [weight], lr=0.0, weight_decay=0.1, radius_mode="initialize", radius_scaler=1.25
+    )
+    target = _spectral_norm(initial.double()).float() * 1.25
+    for grad in (torch.zeros_like(weight), torch.zeros_like(weight), torch.ones_like(weight)):
+        weight.grad = grad
+        optimizer.step()
+        assert torch.equal(weight, initial)
+        state = optimizer.state[weight]
+        torch.testing.assert_close(state["target_radius"], target, rtol=2e-6, atol=0)
+        torch.testing.assert_close(state["power_iter_v"].norm(dim=-2), torch.ones(4, 1))
+        metrics = optimizer.get_diagnostics()[weight]
+        assert not metrics["solver_active"].any()
+        assert not metrics["retraction_norm"].any()
+        assert not metrics["tangent_update_norm"].any()
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_hard_retraction(batched):
     initial = torch.nn.functional.pad(_weights(), (0, 3))
     weight = torch.nn.Parameter(initial if batched else initial[0])
-    optimizer = SpectralSphereOptimizer([weight], lr=0.0, radius_scaler=2.0)
+    optimizer = SpectralSphereOptimizer([weight], lr=0.1, weight_decay=0.5, radius_scaler=2.0)
     _step(optimizer, weight)
     norms = _spectral_norm(weight)
     torch.testing.assert_close(norms, torch.full_like(norms, 2**0.5), atol=1e-6, rtol=0)
@@ -49,7 +74,9 @@ def test_hard_retraction(batched, monkeypatch):
 def test_dynamic_retraction():
     weight = torch.nn.Parameter(_weights())
     optimizer = SpectralSphereOptimizer([weight], lr=0.5, retract_mode="dynamic", retract_alpha=0.2)
-    _step(optimizer, weight)
+    weight.grad = torch.zeros_like(weight)
+    weight.grad[:, 2, 2] = 1
+    optimizer.step()
     torch.testing.assert_close(_spectral_norm(weight), torch.tensor([0.55, 2.7]))
 
 
@@ -69,13 +96,18 @@ def test_decoupled_decay_precedes_retraction(retract_mode, expected):
     torch.testing.assert_close(_spectral_norm(weight), torch.tensor(expected))
 
 
-@pytest.mark.parametrize("gradient", [0.0, 1e-9])
-def test_unrouted_expert_ignores_stale_multiplier(gradient):
+@pytest.mark.parametrize("retract_mode,gradient", [("hard", 0.0), ("dynamic", 1e-9)])
+def test_unrouted_expert_ignores_stale_multiplier(retract_mode, gradient):
     initial = torch.zeros(2, 8, 8)
-    initial[:, 0, 0] = 1.0
+    initial[:, 0, 0] = 2.0
     weight = torch.nn.Parameter(initial.clone())
     optimizer = SpectralSphereOptimizer(
-        [weight], momentum=0.0, lr=0.1, radius_mode="identity", ns_precision="fp32"
+        [weight],
+        momentum=0.0,
+        lr=0.1,
+        radius_mode="identity",
+        ns_precision="fp32",
+        retract_mode=retract_mode,
     )
     optimizer._init_group(optimizer.param_groups[0])
     optimizer.state[weight]["prev_lambda"][1] = 0.3
@@ -88,6 +120,54 @@ def test_unrouted_expert_ignores_stale_multiplier(gradient):
     torch.testing.assert_close(weight[0, 1, 1], torch.tensor(-0.1))
     torch.testing.assert_close(weight[1], initial[1], rtol=0, atol=0)
     assert optimizer.state[weight]["prev_lambda"][1].item() == 0.0
+    metrics = optimizer.get_diagnostics()[weight]
+    assert metrics["solver_active"].tolist() == [True, False]
+    torch.testing.assert_close(metrics["radius_rel_error"], torch.ones(2))
+    expected = torch.tensor([1.0 if retract_mode == "hard" else 0.01, 0.0])
+    torch.testing.assert_close(metrics["retraction_norm"], expected)
+    torch.testing.assert_close(metrics["post_radius_rel_error"], torch.ones(2) - expected)
+    torch.testing.assert_close(metrics["tangent_update_norm"], torch.tensor([0.1, 0.0]))
+    weight.grad = None
+    optimizer.step()
+    assert not optimizer.get_diagnostics()
+
+
+@pytest.mark.parametrize("nesterov", [True, False])
+def test_zero_gradient_uses_accumulated_momentum(nesterov):
+    weight = torch.nn.Parameter(_weights())
+    optimizer = SpectralSphereOptimizer(
+        [weight], lr=0.0, momentum=0.5, nesterov=nesterov, radius_mode="identity"
+    )
+    weight.grad = torch.zeros_like(weight)
+    weight.grad[0, 1, 1] = 1.0
+    optimizer.step()
+    assert torch.equal(weight, _weights())
+    optimizer.param_groups[0]["lr"] = 0.1
+    _step(optimizer, weight)
+    assert weight[0, 1, 1] < 0.2
+    torch.testing.assert_close(weight[0, 0, 0], torch.tensor(1.0))
+    assert torch.equal(weight[1], _weights()[1])
+
+
+def test_coupled_decay_and_disabled_tangent():
+    weight = torch.nn.Parameter(_weights())
+    optimizer = SpectralSphereOptimizer(
+        [weight],
+        momentum=0.0,
+        weight_decay=0.1,
+        use_decoupled_weight_decay=False,
+        radius_mode="identity",
+        extra_scale_factor=0.0,
+    )
+    _step(optimizer, weight)
+    assert torch.equal(weight, _weights())
+    optimizer.param_groups[0]["extra_scale_factor"] = 1.0
+    weight.grad = torch.zeros_like(weight)
+    weight.grad[1] = -0.1 * weight.detach()[1]
+    optimizer.step()
+    assert torch.equal(weight[1], _weights()[1])
+    assert weight[0, 1, 1] < 0.2
+    torch.testing.assert_close(weight[0, 0, 0], torch.tensor(1.0))
 
 
 def test_initial_radius_survives_state_dict_roundtrip():
@@ -111,14 +191,20 @@ def test_split_qkv_retracts_each_projection():
     weight = torch.nn.Parameter(torch.tensor([[2.0, 0.0], [0.0, 3.0], [4.0, 0.0], [0.0, 5.0]]))
     optimizer = SpectralSphereOptimizer(
         [weight],
-        lr=0.0,
+        lr=0.1,
         split_qkv=True,
+        ns_precision="fp32",
         is_qkv_fn=lambda _: True,
         qkv_split_shapes=(2, 1, 1),
         radius_mode="identity",
     )
-    _step(optimizer, weight)
-    torch.testing.assert_close(weight, torch.tensor([[2 / 3, 0], [0, 1], [1, 0], [0, 1.0]]))
+    weight.grad = torch.tensor([[0.0, 1.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.0]])
+    optimizer.step()
+    expected = torch.tensor([[2 / 3, -0.1], [0, 1], [4, 0], [-0.1 / 2**0.5, 1.0]])
+    torch.testing.assert_close(weight, expected)
+    metrics = optimizer.get_diagnostics()[weight]
+    torch.testing.assert_close(metrics["spectral_norm"], torch.tensor([3.0, 4.0, 5.0]))
+    assert metrics["solver_active"].tolist() == [True, False, True]
 
 
 @pytest.mark.parametrize(
@@ -160,6 +246,88 @@ def test_tangent_solver_brackets_distant_warm_starts(monkeypatch):
     phi_warm, _ = _solve_tangent(momentum, u, v, multiplier, optimizer.defaults)
     torch.testing.assert_close(phi_warm, phi, atol=1e-5, rtol=1e-5)
     assert calls == [3]
+
+
+@pytest.mark.parametrize("shape", [(4, 16, 16), (4, 8, 48)])
+def test_bf16_tangent_meets_tolerance(shape):
+    rng = torch.Generator().manual_seed(331)
+    momentum = torch.randn(shape, generator=rng)
+    momentum /= torch.linalg.vector_norm(momentum, dim=(-2, -1), keepdim=True)
+    u = torch.nn.functional.normalize(torch.randn((*shape[:2], 1), generator=rng), dim=-2)
+    v = torch.nn.functional.normalize(torch.randn((shape[0], shape[2], 1), generator=rng), dim=-2)
+    group = SpectralSphereOptimizer([momentum]).defaults
+
+    metrics = {}
+    phi, multiplier = _solve_tangent(
+        momentum, u, v, torch.zeros(shape[0]), group, diagnostics=metrics
+    )
+    residual = (u.mT.double() @ phi.double() @ v.double()).abs().flatten()
+    assert (residual <= group["solver_tol"]).all()
+    torch.testing.assert_close(metrics["solver_residual"], residual.float(), atol=1e-7, rtol=0)
+    assert metrics["solver_interpolated"].any()
+    assert not metrics["solver_fallback"].any()
+    # The result must still track the polar update, including in Gram form.
+    reference = _matrix_sign(
+        momentum + multiplier[:, None, None] * (u @ v.mT), {**group, "ns_precision": "fp32"}
+    )
+    assert (phi - reference).norm() < 0.1 * reference.norm()
+
+
+def test_tangent_solver_reports_iteration_limit_and_repaired_residual():
+    momentum = torch.tensor([[[0.6, 0.8], [0.0, 0.0]], [[0.0, 1.0], [0.0, 0.0]]])
+    u = v = torch.tensor([[[1.0], [0.0]]]).expand(2, -1, -1)
+    group = SpectralSphereOptimizer([momentum], solver_max_iterations=1).defaults
+    metrics = {}
+    phi, multiplier = _solve_tangent(momentum, u, v, torch.zeros(2), group, diagnostics=metrics)
+
+    assert metrics["solver_iterations"].tolist() == [1, 0]
+    assert metrics["solver_fallback"].tolist() == [True, False]
+    assert metrics["solver_residual"][0] > group["solver_tol"]
+    assert (metrics["tangent_residual"] <= group["solver_tol"]).all()
+    assert (phi[:, 0, 0].abs() <= group["solver_tol"]).all()
+    assert (phi[:, 0, 1] > 0.5).all()
+    assert multiplier[0] == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+def test_cuda_warm_step_and_diagnostics_do_not_synchronize():
+    rng = torch.Generator(device="cuda").manual_seed(23)
+    weight = torch.nn.Parameter(torch.randn(2, 32, 256, device="cuda", generator=rng))
+    optimizer = SpectralSphereOptimizer([weight], radius_mode="initialize", momentum=0.0)
+    weight.grad = torch.randn(2, 32, 4, device="cuda", generator=rng) @ torch.randn(
+        2, 4, 256, device="cuda", generator=rng
+    )
+    optimizer.step()
+    weight.grad[1].zero_()
+    before = weight[1].detach().clone()
+    mode = torch.cuda.get_sync_debug_mode()
+    precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        torch.cuda.set_sync_debug_mode("error")
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            optimizer.step()
+        assert torch.get_float32_matmul_precision() == "high"
+        metrics = optimizer.get_diagnostics()[weight]
+        assert all(value.is_cuda and value.shape == (2,) for value in metrics.values())
+    finally:
+        torch.cuda.set_sync_debug_mode(mode)
+        torch.set_float32_matmul_precision(precision)
+
+    assert torch.equal(weight[1], before)
+    assert metrics["solver_active"].tolist() == [True, False]
+    assert metrics["solver_residual"][0] <= optimizer.defaults["solver_tol"]
+    assert metrics["solver_iterations"][1] == 0
+
+
+def test_bf16_gram_low_rank_experts():
+    rng = torch.Generator().manual_seed(23)
+    grad = torch.randn(8, 32, 4, generator=rng) @ torch.randn(8, 4, 384, generator=rng)
+    group = SpectralSphereOptimizer([grad]).defaults
+    phi = _matrix_sign(grad, group)
+    # Rank-deficient Grams used to develop large negative eigenvalues during NS.
+    sigma = _spectral_norm(phi.float())
+    torch.testing.assert_close(sigma, torch.ones_like(sigma), rtol=0.01, atol=0)
 
 
 def test_gram_matches_regular_newton_schulz():
@@ -260,7 +428,7 @@ def test_megatron_factory_supplies_split_shapes_for_tagged_qkv(optimizer_process
     model.fused_projection.is_qkv = True
     collection = ProcessGroupCollection(tp=None, mp=optimizer_process_group)
     config = OptimizerConfig(
-        optimizer="sso", lr=0.0, sso_split_qkv=True, sso_radius_mode="identity"
+        optimizer="sso", lr=0.1, weight_decay=0.5, sso_split_qkv=True, sso_radius_mode="identity"
     )
     optimizer = get_megatron_optimizer(config, [model], pg_collection=collection)
     _step(optimizer.chained_optimizers[0].optimizer, model.fused_projection)
@@ -294,7 +462,10 @@ def test_torch_dist_roundtrip(optimizer_process_group, tmp_path_dist_ckpt):
         restored.sharded_state_dict(model_state, is_loading=True), checkpoint
     )
     restored.load_state_dict(loaded)
-    _step(restored.chained_optimizers[0].optimizer, model.weight)
+    sso_optimizer = restored.chained_optimizers[0].optimizer
+    sso_optimizer.param_groups[0]["lr"] = 0.1
+    sso_optimizer.param_groups[0]["weight_decay"] = 0.5
+    _step(sso_optimizer, model.weight)
     torch.testing.assert_close(_spectral_norm(model.weight), torch.tensor([0.5, 3.0]))
 
 

@@ -327,15 +327,25 @@ def _initial_direction(weight):
 
 
 def _power_iteration(weight, v, steps):
+    """Track the stronger of the warm start and an independent row direction."""
     tiny = torch.finfo(torch.float32).tiny
     weight = weight.float()
+    # A new leading right singular vector can be orthogonal to the old one.
+    # Seed a second column from the largest row residual without forming W - Wvv.T.
+    residual_sq = weight.norm(dim=-1).square() - weight.bmm(v).squeeze(-1).square()
+    row = residual_sq.argmax(dim=-1, keepdim=True)
+    probe = weight.gather(1, row.unsqueeze(-1).expand(-1, 1, weight.size(-1))).mT
+    probe = probe - v * v.mT.bmm(probe)
+    v = torch.cat((v, probe), dim=-1)
     for _ in range(steps):
-        u = _normalize(weight.bmm(v), tiny)
-        next_v = _normalize(weight.mT.bmm(u), tiny)
-        # Zero weights have no preferred direction. Keep a unit seed for the next step.
+        u = torch.nn.functional.normalize(weight.bmm(v), dim=-2, eps=tiny)
+        next_v = torch.nn.functional.normalize(weight.mT.bmm(u), dim=-2, eps=tiny)
+        # For zero weights the first column retains the unit warm start.
         v = torch.where(next_v.abs().amax(dim=-2, keepdim=True) > 0, next_v, v)
     wv = weight.bmm(v)
-    sigma = torch.linalg.vector_norm(wv, dim=(-2, -1), keepdim=True)
+    sigma, best = wv.norm(dim=-2, keepdim=True).max(dim=-1, keepdim=True)
+    wv = wv.gather(-1, best.expand(-1, wv.size(-2), -1))
+    v = v.gather(-1, best.expand(-1, v.size(-2), -1))
     return sigma.flatten(), wv / sigma.clamp_min(tiny), v
 
 
@@ -442,8 +452,8 @@ class SpectralSphereOptimizer(torch.optim.Optimizer):
         self.pg_collection = pg_collection
         self.is_qkv_fn = is_qkv_fn or (lambda p: getattr(p, "is_qkv", False))
         self.qkv_split_shapes = qkv_split_shapes
-        self._cold_params = set()
-        self._diagnostics = {}
+        self._cold_params: set[torch.Tensor] = set()
+        self._diagnostics: dict[torch.Tensor, dict[str, torch.Tensor]] = {}
         super().__init__(params, defaults)
         for group in self.param_groups:
             _validate_sso_options(group)
@@ -518,7 +528,7 @@ class SpectralSphereOptimizer(torch.optim.Optimizer):
 
         spectral_norm, target_radius, radius_rel_error and weight_norm describe the
         pre-decay weight. Relative errors are absolute, divided by max(target, eps).
-        post_radius_rel_error uses one power iteration from the current direction.
+        post_radius_rel_error uses one iteration from the current direction and a row probe.
         retraction_norm and tangent_update_norm measure the separate Frobenius
         changes after decay and after retraction, respectively.
 

@@ -59,6 +59,24 @@ def test_initial_radius_and_zero_lr(transpose, monkeypatch):
         assert not metrics["tangent_update_norm"].any()
 
 
+def test_power_iteration_tracks_orthogonal_updates():
+    # The first matrix leaves zero. The second gains a new top singular vector
+    # orthogonal to the one returned by the cold eigensolve.
+    weight = torch.nn.Parameter(torch.diag_embed(torch.tensor([[0.0, 0.0], [1.0, 0.98]])))
+    optimizer = SpectralSphereOptimizer([weight], lr=0.1, momentum=0.0, radius_mode="identity")
+    weight.grad = torch.diag_embed(torch.tensor([[-1.0, 0.0], [0.0, -1.0]]))
+
+    optimizer.step()
+    sigma = _spectral_norm(weight.detach())
+    torch.testing.assert_close(sigma, torch.tensor([0.1, 1.08]))
+    metrics = optimizer.get_diagnostics()[weight]
+    torch.testing.assert_close(metrics["post_radius_rel_error"], (sigma - 1).abs())
+
+    optimizer.step()
+    torch.testing.assert_close(optimizer.get_diagnostics()[weight]["spectral_norm"], sigma)
+    torch.testing.assert_close(_spectral_norm(weight), torch.ones(2))
+
+
 @pytest.mark.parametrize("batched", [False, True])
 def test_hard_retraction(batched):
     initial = torch.nn.functional.pad(_weights(), (0, 3))

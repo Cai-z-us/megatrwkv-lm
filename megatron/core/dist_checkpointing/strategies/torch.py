@@ -743,7 +743,8 @@ class TorchDistSaveShardedStrategy:
         cached_metadata: bool = False,
         separation_hint: Optional[str] = None,
         cpu_shm_mode: bool = False,
-    ):
+        single_file_per_rank: bool = True,
+    ) -> None:
         """Adds parameters specific to PyT Distributed format
         Args:
             backend (str): format backend string
@@ -752,7 +753,7 @@ class TorchDistSaveShardedStrategy:
                 for deduplication, but replica_id aware deduplication is more coherent.
                 Default is True (recommended to keep it).
             thread_count (int, optional): threads to use during saving.
-                Affects the number of files in the checkpoint (saving ranks * num_threads).
+                With single_file_per_rank=True, each saving rank writes one file per thread.
             cached_metadata (bool, optional): Enables using cached global metadata to avoid
                 gathering local metadata every checkpointing invocation
             separation_hint(str, optional): If provided, all tensors whose keys have this
@@ -761,6 +762,10 @@ class TorchDistSaveShardedStrategy:
                 training process before handing off to the async worker. Avoids CUDA IPC /
                 NVLink fabric handles in the worker subprocess. Only applies with nvrx async
                 strategy.
+            single_file_per_rank (bool, optional): For synchronous saves with PyTorch's
+                FileSystemWriter, set to False to write each tensor or blob to a separate
+                file and reduce peak host memory. Defaults to True. Ignored by MSC and
+                async saves.
         """
         self.backend = backend
         self.version = version
@@ -788,6 +793,7 @@ class TorchDistSaveShardedStrategy:
 
         self.separation_hint = separation_hint
         self.cpu_shm_mode = cpu_shm_mode
+        self.single_file_per_rank = single_file_per_rank
 
         self.validated_loaded_metadata_reuse = False
 
@@ -811,7 +817,11 @@ class TorchDistSaveShardedStrategy:
         )
         pyt_state_dict = mcore_to_pyt_state_dict(sharded_state_dict, False)
 
-        writer = _get_filesystem_writer(checkpoint_dir, thread_count=self.thread_count)
+        writer = _get_filesystem_writer(
+            checkpoint_dir,
+            thread_count=self.thread_count,
+            single_file_per_rank=self.single_file_per_rank,
+        )
 
         checkpoint.save(
             pyt_state_dict,
@@ -932,13 +942,15 @@ class TorchDistSaveShardedStrategy:
 
 
 def _get_filesystem_writer(
-    checkpoint_dir: Union[str, Path], thread_count: int = 1
+    checkpoint_dir: Union[str, Path], thread_count: int = 1, single_file_per_rank: bool = True
 ) -> FileSystemWriter:
     if MultiStorageClientFeature.is_enabled():
         msc = MultiStorageClientFeature.import_package()
         return msc.torch.MultiStorageFileSystemWriter(checkpoint_dir, thread_count=thread_count)
 
-    return FileSystemWriter(checkpoint_dir, thread_count=thread_count)
+    return FileSystemWriter(
+        checkpoint_dir, thread_count=thread_count, single_file_per_rank=single_file_per_rank
+    )
 
 
 def _get_filesystem_reader(

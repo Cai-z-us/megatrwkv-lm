@@ -1,11 +1,12 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
-"""Tests for PyTorch DCP based checkpoint format. """
+"""Tests for PyTorch DCP based checkpoint format."""
 
 import pickle
 from copy import deepcopy
 from dataclasses import fields
 
+import pytest
 import torch
 
 from megatron.core.dist_checkpointing import ShardedTensor, load, save
@@ -98,9 +99,14 @@ class TestCPUTensors:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    def test_cpu_tensors_dont_take_too_much_space(self, tmp_path_dist_ckpt):
+    @pytest.mark.parametrize(
+        "strategy_kwargs, expected_files", [({}, 1), ({"single_file_per_rank": False}, 3)]
+    )
+    def test_cpu_tensors_dont_take_too_much_space(
+        self, tmp_path_dist_ckpt, strategy_kwargs, expected_files
+    ):
         large_cuda_tensor = torch.ones(1_000_000, dtype=torch.float, device='cuda')
-        large_cpu_tensor = torch.ones(1_000_000, dtype=torch.float)
+        large_cpu_tensor = torch.arange(1_000_000, dtype=torch.float)
         # Create small tensors which are a view of a large tensor
         sharded_state_dict = {
             'sd_keyA': ShardedTensor.from_rank_offsets(
@@ -114,10 +120,16 @@ class TestCPUTensors:
         with TempNamedDir(
             tmp_path_dist_ckpt / 'test_cpu_tensors_dont_take_too_much_space'
         ) as ckpt_dir:
-            save(sharded_state_dict, ckpt_dir)
+            strategy = TorchDistSaveShardedStrategy(**strategy_kwargs)
+            save(sharded_state_dict, ckpt_dir, strategy)
 
-            distcp_files = [(ckpt_dir / '__0_0.distcp')]
+            # Rank zero writes both tensor views and the common state.
+            distcp_files = list(ckpt_dir.glob("__0_*.distcp"))
+            assert len(distcp_files) == expected_files
             for file in distcp_files:
-                assert file.exists()
-                file_size = file.stat().st_size
-                assert file_size < 10_000, file.name
+                assert file.stat().st_size < 10_000, file.name
+
+            target = {key: shard.without_data() for key, shard in sharded_state_dict.items()}
+            loaded = load(target, ckpt_dir)
+            assert torch.equal(loaded["sd_keyA"], large_cuda_tensor[:10].cpu())
+            assert torch.equal(loaded["sd_keyB"], large_cpu_tensor[:10])

@@ -8,6 +8,7 @@ from copy import deepcopy
 import pytest
 import torch
 
+from megatron.core.dist_checkpointing import load, save
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -17,6 +18,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -211,5 +213,80 @@ def test_mhc_bf16_parameter_state_round_trip(precision_aware):
         assert mixed_group_count.item() > 0, "No rank owns mHC and BF16 shards in the same group"
 
         _check_parameter_state_round_trip(model, optimizer)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("store_param_remainders", [False, True])
+def test_precision_aware_dp_reshardable_resume(tmp_path_dist_ckpt, store_param_remainders):
+    """Resume TE Adam in the existing shards and replay the next update exactly."""
+    te_optimizers = pytest.importorskip("transformer_engine.pytorch.optimizers")
+
+    Utils.initialize_model_parallel()
+    try:
+        model = torch.nn.Linear(256, 256, device="cuda", dtype=torch.bfloat16)
+        ddp = DistributedDataParallel(
+            TransformerConfig(num_layers=1, hidden_size=256, num_attention_heads=1, bf16=True),
+            DistributedDataParallelConfig(use_distributed_optimizer=True, grad_reduce_in_fp32=True),
+            model,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+        ddp.broadcast_params()
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                lr=0.01,
+                bf16=True,
+                use_distributed_optimizer=True,
+                use_precision_aware_optimizer=True,
+                exp_avg_dtype=torch.bfloat16,
+                store_param_remainders=store_param_remainders,
+                clip_grad=0.0,
+            ),
+            [ddp],
+        )
+        if hasattr(optimizer, "chained_optimizers"):
+            (optimizer,) = optimizer.chained_optimizers
+        adam = optimizer.optimizer
+        assert isinstance(adam, te_optimizers.FusedAdam)
+        assert len(adam.param_groups) == 2
+        for i, group in enumerate(adam.param_groups):
+            group["lr"] = 0.003 * (i + 1)
+
+        def step(grad):
+            for i, param in enumerate(model.parameters()):
+                param.main_grad.fill_(grad * (i + 1))
+            assert optimizer.step()[0]
+
+        def snapshot():
+            return deepcopy((model.state_dict(), optimizer.state_dict(), list(adam.state.values())))
+
+        step(0.123)
+        first = snapshot()
+        metadata = {"distrib_optim_sharding_type": "dp_reshardable", "checkpoint_version": 3.1}
+        with TempNamedDir(tmp_path_dist_ckpt / "te_adam") as ckpt_dir:
+            save(optimizer.sharded_state_dict({}, metadata=metadata), ckpt_dir)
+            step(-0.456)
+            second = snapshot()
+
+            # Restore the BF16 half of the weights as the model checkpoint does.
+            model.load_state_dict(first[0])
+            for group in adam.param_groups:
+                group["lr"] = 0.0
+            shards = {param: dict(state) for param, state in adam.state.items()}
+            ddp.offload_grad_buffers()
+            template = optimizer.sharded_state_dict({}, metadata=metadata, is_loading=True)
+            loaded = load(template, ckpt_dir)
+            # The DCP read itself must fill the live moments, including BF16 exp_avg.
+            torch.testing.assert_close(list(adam.state.values()), first[2], rtol=0, atol=0)
+            loaded["optimizer"]["param_groups"].reverse()
+            optimizer.load_state_dict(loaded)
+            ddp.restore_grad_buffers()
+
+        for param, state in shards.items():
+            for key, tensor in state.items():
+                assert adam.state[param][key].is_set_to(tensor)
+        torch.testing.assert_close(snapshot(), first, rtol=0, atol=0)
+        step(-0.456)
+        torch.testing.assert_close(snapshot(), second, rtol=0, atol=0)
     finally:
         Utils.destroy_model_parallel()

@@ -7,6 +7,7 @@ import itertools
 import logging
 import re
 from collections import ChainMap, defaultdict
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from logging import getLogger
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -14,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import torch
 import torch.nn.functional
 
-from megatron.core.utils import get_model_config, log_single_rank
+from megatron.core.utils import get_model_config, is_te_min_version, log_single_rank
 
 from ..dist_checkpointing.optimizer import KEEP_VARS_HINT
 
@@ -1144,6 +1145,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         assert len(steps) <= 1, f"steps: {steps}"
         return next(iter(steps), None)
 
+    @property
+    def _use_precision_aware_te(self) -> bool:
+        """Whether TE owns the master weights and supports per-shard initialization."""
+        return (
+            USING_TE_OPTIMIZER
+            and isinstance(self.optimizer, Adam)
+            and self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            and is_te_min_version("2.1.0")
+        )
+
     def state_dict(self):
         """
         The state dict contains all non-DP-rank-dependent (i.e., non-parameter-
@@ -1152,7 +1163,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         optimizer state (e.g., exp_avg, exp_avg_sq) are stored in a separate
         checkpoint file by calling 'save_parameter_state()'.
         """
-        inner_state_dict = self.optimizer.state_dict()
+        if self._use_precision_aware_te:
+            # FusedAdam.state_dict() expands low-precision moments to FP32. Only
+            # the groups are needed here, since parameter state is saved separately.
+            inner_state_dict = {"param_groups": [g.copy() for g in self.optimizer.param_groups]}
+        else:
+            inner_state_dict = self.optimizer.state_dict()
         state_dict = {}
 
         # Extract 'step', for non-Apex/TE support.
@@ -1213,10 +1229,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         any tensor dimension information, so we must get these dimensions from
         the DP shards mapped during DistributedOptimizer.__init__().
 
-        The tensor parameter state is loaded via load_parameter_state(), and
-        so this method also must populate the loaded state dict with dummy
-        tensor data (i.e., via torch.empty() below). This will be overwritten
-        during load_parameter_state().
+        For precision-aware TE with dp_reshardable checkpoints, DCP loads into
+        the optimizer's existing shards. Otherwise, allocate dummy state as
+        needed before loading the tensor data via load_parameter_state().
 
         ** Note: Torch optimizer's state structure. **
         The Torch optimizer stores its state in two levels. The top level is a
@@ -1245,12 +1260,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             if isinstance(self.optimizer, HybridDeviceOptimizer):
                 self.optimizer.dummy_step()
 
-        # Get the Torch optimizer's state dict.
-        # - This 'inner' optimizer at this point is unallocated, and only
-        #   contains an integer ordering of parameters within each group, and
-        #   the ordering of parameters within its flattened parameter state
-        #   list.
-
+        # DCP may already have filled views into TE's live state. A round trip
+        # through FusedAdam would expand, cast and replace all of those tensors.
+        reuse_state = (
+            state_dict.get("param_state_sharding_type") == "dp_reshardable"
+            and self._use_precision_aware_te
+            and bool(self.optimizer.state)
+        )
         # Pair each current param_group with its saved counterpart by identifier tuple.
         # Construction order isn't part of the checkpoint, so we match by a tuple of
         # per-group config (``param_group_identifier_keys``) rather than by position.
@@ -1268,7 +1284,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for param_group in state_dict["optimizer"]["param_groups"]:
             needed_groups = make_needed_groups(param_group)
             param_groups_map[needed_groups] = param_group
-        inner_state_dict = self.optimizer.state_dict()
+        if reuse_state:
+            inner_state_dict = {
+                "param_groups": self.optimizer.param_groups,
+                "state": self.optimizer.state,
+            }
+        else:
+            inner_state_dict = self.optimizer.state_dict()
         state_dict_param_groups = []
         for inner_param_group in inner_state_dict["param_groups"]:
             needed_groups = make_needed_groups(inner_param_group)
@@ -1276,6 +1298,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             saved_param_group = find_saved_param_group(needed_groups, param_groups_map)
             if saved_param_group is None:
                 raise ValueError(_missing_param_group_message(needed_groups, param_groups_map))
+            if reuse_state:
+                saved_param_group = deepcopy(saved_param_group)
             state_dict_param_groups.append(
                 {**saved_param_group, "params": inner_param_group['params']}
             )
@@ -1353,10 +1377,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     if "step" in v:
                         v["step"] = step.detach().clone()
 
-        # Optimizer.
-        self.optimizer.load_state_dict(
-            {"state": state_dict_state, "param_groups": state_dict_param_groups}
-        )
+        if reuse_state:
+            for group, saved in zip(self.optimizer.param_groups, state_dict_param_groups):
+                # An unstepped checkpoint has no counter. Keep local parameter views.
+                group.pop("step", None)
+                group.update(saved)
+        else:
+            self.optimizer.load_state_dict(
+                {"state": state_dict_state, "param_groups": state_dict_param_groups}
+            )
 
         # Grad scaler.
         if 'grad_scaler' not in state_dict:
@@ -1402,7 +1431,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             else:
                 raise NotImplementedError(f'Unknown sharding_type: {sharding_type}')
 
-    def _get_main_param_and_optimizer_states(self, model_param):
+    def _get_main_param_and_optimizer_states(self, model_param, is_loading: bool = False):
         """Return a dict containing the main param and optimizer states corresponding to the input
         model_param.
 
@@ -1416,7 +1445,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for k in self.optimizer.state[sharded_model_param]:
                 if not isinstance(self.optimizer.state[sharded_model_param][k], torch.Tensor):
                     continue
-                if isinstance(self.optimizer, HybridDeviceOptimizer):
+                # BF16 has no scale. DCP can read the saved FP32 values straight
+                # into the BF16 destination without a full FP32 loading template.
+                if isinstance(self.optimizer, HybridDeviceOptimizer) or (
+                    is_loading and self.optimizer.name_to_dtype_map[k] == torch.bfloat16
+                ):
                     tensors[k] = self.optimizer.state[sharded_model_param][k]
                     continue
 
@@ -1518,16 +1551,24 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if k == "step" or not isinstance(v, torch.Tensor):
                     # Scalar counters are restored separately from param_groups.
                     continue
+                if k == "param":
+                    k = "master_param"
                 if isinstance(self.optimizer, HybridDeviceOptimizer):
-                    if k == "param":
-                        k = "master_param"
                     self.optimizer.state[sharded_model_param][k] = v
                     continue
 
-                if k == "param":
-                    self.optimizer.set_scaled_state(sharded_model_param, "master_param", v)
-                else:
-                    self.optimizer.set_scaled_state(sharded_model_param, k, v)
+                # DCP returns detached views of the tensors it filled in place.
+                dst = self.optimizer.state[sharded_model_param].get(k)
+                if dst is not None and self.optimizer.name_to_dtype_map[k] in (
+                    torch.float32,
+                    torch.bfloat16,
+                ):
+                    if dst.is_set_to(v):
+                        continue
+                    if dst.dtype == torch.bfloat16:
+                        dst.copy_(v)
+                        continue
+                self.optimizer.set_scaled_state(sharded_model_param, k, v)
         else:
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
             optim_state = self.optimizer.state[main_param]
@@ -1552,7 +1593,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     continue
                 dst_tensors[key].copy_(tensors[source_key])
 
-    def get_parameter_state_dp_reshardable(self):
+    def get_parameter_state_dp_reshardable(self, is_loading: bool = False) -> Dict[str | int, Any]:
         """Get internal representation of parameter state without any copies and modifications.
 
         This is referred to as "fully sharded bucket space" because the optimizer state is
@@ -1560,7 +1601,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         follows the internal structure of the Distributed Optimizer buckets)
         as opposed to model-centric (typical structure of PyT optimizers)
         """
-        state = {
+        state: Dict[str | int, Any] = {
             "per_bucket_numel": self.per_bucket_numel,
             "per_bucket_numel_unpadded": self.per_bucket_numel_unpadded,
         }
@@ -1574,7 +1615,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 for bucket_idx, gbuf_range_map in enumerate(gbuf_range_map_for_all_buckets):
                     bucket_state = []
                     for model_param, param_range_map in gbuf_range_map["param_map"].items():
-                        tensors = self._get_main_param_and_optimizer_states(model_param)
+                        tensors = self._get_main_param_and_optimizer_states(
+                            model_param, is_loading=is_loading
+                        )
                         tensors.update(
                             {
                                 "gbuf_local_start": param_range_map["gbuf_local"].start,
@@ -1894,10 +1937,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             }
 
         if is_loading:
-            # Call the distributed optimizer's specialized load_state_dict(),
-            # which conditionally skips re-allocating the optimizer's state if
-            # already initialized, which in turn reduces memory fragmentation.
-            self.load_state_dict(self.state_dict())
+            if sharding_type == "dp_reshardable" and self._use_precision_aware_te:
+                # Initialize missing shards as in FusedAdam.step(), without a second
+                # set of dummy tensors or a round trip through the optimizer.
+                for group in self.optimizer.param_groups:
+                    for param in group["params"]:
+                        if not self.optimizer.state[param]:
+                            store_remainders = (
+                                self.optimizer.store_param_remainders
+                                and param.dtype == torch.bfloat16
+                            )
+                            self.optimizer.initialize_state(param, store_remainders)
+            else:
+                self.load_state_dict(self.state_dict())
         if sharding_type == 'dp_reshardable':
             param_state = self.sharded_param_state_dp_reshardable(
                 model_sharded_state_dict, is_loading, metadata
@@ -2216,7 +2268,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_rank = self.data_parallel_group.rank()
         data_parallel_world_size = self.data_parallel_group.size()
 
-        state = self.get_parameter_state_dp_reshardable()
+        state = self.get_parameter_state_dp_reshardable(is_loading=is_loading)
         # per_bucket_numel metadata is saved separately for each TPxPP domain.
         for per_bucket_key in ('per_bucket_numel', 'per_bucket_numel_unpadded'):
             key = (
